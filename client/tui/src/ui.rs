@@ -174,6 +174,7 @@ pub enum Action {
     Restart,
     PasswordSubmit,
     PasswordCancel,
+    PasswordForceQuit,
     ClearLog,
 }
 
@@ -518,7 +519,7 @@ fn handle_run_key(app: &mut App, key: KeyEvent) -> Action {
 fn handle_password_key(app: &mut App, key: KeyEvent) -> Action {
     if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
         let _ = app.take_password_prompt();
-        return Action::PasswordCancel;
+        return Action::PasswordForceQuit;
     }
     match key.code {
         KeyCode::Esc => {
@@ -664,6 +665,27 @@ pub fn note_stop_password_fail(app: &mut App, failures: u8, locked: bool) {
 pub fn note_stop_no_tty(app: &mut App) {
     restore_run_if_alive(app);
     app.set_status(sudo::NO_TTY_MSG, true);
+}
+
+pub fn note_quit_need_password(app: &mut App, failures: u8) {
+    app.tab = Tab::Run;
+    app.focus = Focus::Stop;
+    app.begin_password_prompt(failures);
+    app.set_status(
+        "输入 sudo 密码以停止 hy 并退出（Esc 取消，Ctrl+C 留后台直接退出）",
+        false,
+    );
+}
+
+pub fn note_adopted(app: &mut App, pid: u32) {
+    app.tab = Tab::Run;
+    app.focus = Focus::Stop;
+    app.run_phase = RunPhase::Running;
+    app.hy_pid = Some(pid);
+    app.started_at = Some(Instant::now());
+    app.saw_success = true;
+    app.ifstats.reset();
+    app.set_status(format!("已接管后台 hy (pid {pid})"), false);
 }
 
 pub fn note_quit_hy_maybe_running(app: &mut App) {
@@ -1394,5 +1416,18 @@ mod tests {
         assert_ne!(app2.run_phase, RunPhase::Stopped);
         assert_eq!(app2.run_phase, RunPhase::Running);
         assert_eq!(app2.hy_pid, Some(7));
+    }
+
+    #[test]
+    fn password_ctrl_c_forces_quit_and_adopted_marks_connected() {
+        let mut app = App::new();
+        note_adopted(&mut app, 321);
+        assert_eq!(app.run_phase, RunPhase::Running);
+        assert_eq!(app.hy_pid, Some(321));
+        app.begin_password_prompt(0);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let action = handle_key(&mut app, ctrl_c);
+        assert!(matches!(action, Action::PasswordForceQuit));
+        assert!(app.password_prompt.is_none());
     }
 }

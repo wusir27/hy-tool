@@ -7,7 +7,7 @@ on:
       tag:
         description: GitHub release tag to attach Linux gnu hy-tui bins
         required: true
-        default: tui-v0.1.0
+        default: tui-v0.1.2
 
 permissions:
   contents: write

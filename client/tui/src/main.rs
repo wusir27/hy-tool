@@ -102,6 +102,9 @@ struct Runtime {
     pending_plan: Option<sudo::LaunchPlan>,
     spawn_used_password: bool,
     restart_after_stop: bool,
+    quit_after_stop: bool,
+    should_exit: bool,
+    orphan_quit_pid: Option<u32>,
     password_kind: PasswordKind,
     fetch_job: Option<FetchJob>,
     prepare_job: Option<PrepareJob>,
@@ -212,24 +215,40 @@ impl Runtime {
             Ok(StopJobResult::Exited) => {
                 ui::append_logs(app, self.session.poll_logs());
                 ui::note_stopped(app);
+                let quit = self.quit_after_stop;
                 let restart = self.restart_after_stop;
+                self.quit_after_stop = false;
                 self.restart_after_stop = false;
-                if restart {
+                if quit {
+                    self.should_exit = true;
+                } else if restart {
                     begin_start(self, app).await;
                 }
             }
             Ok(StopJobResult::NeedsPassword(proc)) => {
+                let pid = proc.hy_pid;
                 self.session.process = Some(proc);
                 ui::append_logs(app, self.session.poll_logs());
                 ui::restore_run_if_alive(app);
                 if !sudo::has_tty() {
                     ui::note_stop_no_tty(app);
                     self.restart_after_stop = false;
+                    if self.quit_after_stop {
+                        self.quit_after_stop = false;
+                        if self.session.quit() {
+                            self.orphan_quit_pid = Some(pid);
+                        }
+                        self.should_exit = true;
+                    }
                     return;
                 }
                 self.session.password_failures = 0;
                 self.password_kind = PasswordKind::Stop;
-                ui::note_need_password(app, 0);
+                if self.quit_after_stop {
+                    ui::note_quit_need_password(app, 0);
+                } else {
+                    ui::note_need_password(app, 0);
+                }
                 ui::restore_run_if_alive(app);
             }
             Ok(StopJobResult::PasswordRejected(proc)) => {
@@ -239,6 +258,7 @@ impl Runtime {
                 let locked = self.session.password_locked_out();
                 if locked {
                     self.restart_after_stop = false;
+                    self.quit_after_stop = false;
                 }
                 self.password_kind = PasswordKind::Stop;
                 ui::note_stop_password_fail(app, self.session.password_failures, locked);
@@ -250,10 +270,12 @@ impl Runtime {
                 }
                 ui::append_logs(app, self.session.poll_logs());
                 self.restart_after_stop = false;
+                self.quit_after_stop = false;
                 ui::note_stop_err(app, &err);
             }
             Err(e) => {
                 self.restart_after_stop = false;
+                self.quit_after_stop = false;
                 ui::note_stop_err(app, &format!("stop task failed: {e}"));
             }
         }
@@ -391,14 +413,30 @@ fn submit_stop_password(rt: &mut Runtime, app: &mut App, prompt: ui::PasswordPro
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let home = config_gen::home_dir().ok();
+    let _instance_lock = if let Some(ref h) = home {
+        match sudo::acquire_instance_lock(h) {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
     let mut terminal = setup()?;
-    let _guard = TerminalGuard;
+    let guard = TerminalGuard;
     let mut app = App::new();
     let mut rt = Runtime {
         session: sudo::StartSession::new(),
         pending_plan: None,
         spawn_used_password: false,
         restart_after_stop: false,
+        quit_after_stop: false,
+        should_exit: false,
+        orphan_quit_pid: None,
         password_kind: PasswordKind::Start,
         fetch_job: None,
         prepare_job: None,
@@ -406,15 +444,33 @@ async fn main() -> Result<()> {
         stop_job: None,
     };
 
-    if let Ok(home) = config_gen::home_dir() {
-        if !fetch_hy::default_hy_bin(&home).is_file() {
+    if let Some(ref home) = home {
+        if let Some(orphan) = sudo::probe_orphan_hy(home) {
+            let pid = orphan.hy_pid;
+            rt.session.record_child(orphan);
+            ui::note_adopted(&mut app, pid);
+        } else if !fetch_hy::default_hy_bin(home).is_file() {
             ui::note_downloading(&mut app);
             rt.fetch_job = Some(start_fetch());
         }
     }
 
+    #[cfg(unix)]
+    install_exit_signal_flag();
+
     loop {
         rt.pump(&mut app).await;
+        if rt.should_exit {
+            break;
+        }
+        #[cfg(unix)]
+        if EXIT_SIGNAL_GOT.load(std::sync::atomic::Ordering::Relaxed) {
+            let pid = app.hy_pid;
+            if rt.session.quit() {
+                rt.orphan_quit_pid = pid;
+            }
+            break;
+        }
         terminal.draw(|frame| ui::draw(frame, &app))?;
         if !event::poll(Duration::from_millis(200))? {
             continue;
@@ -427,10 +483,12 @@ async fn main() -> Result<()> {
         }
         match ui::handle_key(&mut app, key) {
             Action::Quit => {
-                if rt.session.quit() {
-                    ui::note_quit_hy_maybe_running(&mut app);
+                if rt.session.has_child() || rt.stop_job.is_some() {
+                    rt.quit_after_stop = true;
+                    rt.request_stop(&mut app, false, None);
+                } else {
+                    break;
                 }
-                break;
             }
             Action::Save => match config_gen::save_to_home(&app.form).await {
                 Ok(path) => ui::note_save_ok(&mut app, &path.display().to_string()),
@@ -445,8 +503,12 @@ async fn main() -> Result<()> {
                 }
             }
             Action::Start => begin_start(&mut rt, &mut app).await,
-            Action::Stop => rt.request_stop(&mut app, false, None),
+            Action::Stop => {
+                rt.quit_after_stop = false;
+                rt.request_stop(&mut app, false, None);
+            }
             Action::Restart => {
+                rt.quit_after_stop = false;
                 if rt.session.has_child() || rt.stop_job.is_some() {
                     rt.request_stop(&mut app, true, None);
                 } else {
@@ -461,8 +523,31 @@ async fn main() -> Result<()> {
                     ui::note_password_cancel(&mut app);
                 }
                 PasswordKind::Stop => {
-                    ui::note_stop_password_cancel(&mut app);
+                    rt.quit_after_stop = false;
                     rt.restart_after_stop = false;
+                    ui::note_stop_password_cancel(&mut app);
+                }
+            },
+            Action::PasswordForceQuit => match rt.password_kind {
+                PasswordKind::Start => {
+                    rt.pending_plan = None;
+                    rt.session.cancel();
+                    ui::note_password_cancel(&mut app);
+                }
+                PasswordKind::Stop => {
+                    let was_quitting = rt.quit_after_stop;
+                    rt.quit_after_stop = false;
+                    rt.restart_after_stop = false;
+                    if was_quitting {
+                        let pid = app.hy_pid;
+                        if rt.session.quit() {
+                            rt.orphan_quit_pid = pid;
+                            ui::note_quit_hy_maybe_running(&mut app);
+                        }
+                        break;
+                    } else {
+                        ui::note_stop_password_cancel(&mut app);
+                    }
                 }
             },
             Action::ClearLog => {
@@ -471,5 +556,31 @@ async fn main() -> Result<()> {
             Action::None => {}
         }
     }
+
+    let orphan_pid = rt.orphan_quit_pid;
+    drop(terminal);
+    drop(guard);
+    if let Some(pid) = orphan_pid {
+        eprintln!(
+            "WARN: hy (pid {pid}) 仍在后台运行，utun 未释放；重开 hy-tui 可接管停止，或执行: sudo kill -INT {pid}"
+        );
+    }
     Ok(())
+}
+
+#[cfg(unix)]
+static EXIT_SIGNAL_GOT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn on_exit_signal(_: libc::c_int) {
+    EXIT_SIGNAL_GOT.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+fn install_exit_signal_flag() {
+    unsafe {
+        libc::signal(libc::SIGTERM, on_exit_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGHUP, on_exit_signal as *const () as libc::sighandler_t);
+    }
 }

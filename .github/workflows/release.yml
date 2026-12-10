@@ -1,0 +1,102 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "tui-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+        with:
+          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu
+      - name: Install zig + cargo-zigbuild
+        run: |
+          curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz
+          sudo tar -C /usr/local -xJf /tmp/zig.tar.xz
+          echo "/usr/local/zig-linux-x86_64-0.13.0" >> "$GITHUB_PATH"
+          cargo install cargo-zigbuild --version 0.21.8
+      - name: Build gnu targets against glibc 2.34
+        working-directory: client/tui
+        run: |
+          cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.34
+          cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.34
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp target/x86_64-unknown-linux-gnu/release/hy-tui "$GITHUB_WORKSPACE/dist/hy-tui-linux-amd64"
+          cp target/aarch64-unknown-linux-gnu/release/hy-tui "$GITHUB_WORKSPACE/dist/hy-tui-linux-arm64"
+          chmod +x "$GITHUB_WORKSPACE/dist/hy-tui-linux-amd64" "$GITHUB_WORKSPACE/dist/hy-tui-linux-arm64"
+          sh "$GITHUB_WORKSPACE/.github/scripts/check-glibc-max.sh" "$GITHUB_WORKSPACE/dist/hy-tui-linux-amd64" 2.34
+          sh "$GITHUB_WORKSPACE/.github/scripts/check-glibc-max.sh" "$GITHUB_WORKSPACE/dist/hy-tui-linux-arm64" 2.34
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/hy-tui-linux-*
+
+  darwin:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build Apple Silicon and Intel
+        working-directory: client/tui
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp target/aarch64-apple-darwin/release/hy-tui "$GITHUB_WORKSPACE/dist/hy-tui-darwin-arm64"
+          cp target/x86_64-apple-darwin/release/hy-tui "$GITHUB_WORKSPACE/dist/hy-tui-darwin-amd64"
+          chmod +x "$GITHUB_WORKSPACE/dist/hy-tui-darwin-arm64" "$GITHUB_WORKSPACE/dist/hy-tui-darwin-amd64"
+          file "$GITHUB_WORKSPACE/dist/hy-tui-darwin-arm64" "$GITHUB_WORKSPACE/dist/hy-tui-darwin-amd64"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-darwin
+          path: dist/hy-tui-darwin-*
+
+  publish:
+    needs: [linux, darwin]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          chmod +x hy-tui-*
+          sha256sum \
+            hy-tui-darwin-amd64 \
+            hy-tui-darwin-arm64 \
+            hy-tui-linux-amd64 \
+            hy-tui-linux-arm64 \
+            > SHA256SUMS
+          cat SHA256SUMS
+          TITLE="hy-tui ${TAG}"
+          cat > /tmp/notes.md <<EOF
+          ${TITLE}
+
+          - hy-tui-linux-amd64
+          - hy-tui-linux-arm64
+          - hy-tui-darwin-arm64
+          - hy-tui-darwin-amd64
+          - SHA256SUMS
+
+          退出 TUI 时若 \`hy\` 仍在运行，先 \`sudo -n kill -INT\`，timestamp 过期则弹密码框停掉 \`hy\` 并释放 \`utun\`。记录 \`~/.hy/hy.pid\` 以便异常退出后重开接管；新增 \`~/.hy/tui.lock\` 单实例锁防止多开误停。
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" hy-tui-* SHA256SUMS --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file /tmp/notes.md
+          else
+            gh release create "$TAG" hy-tui-* SHA256SUMS --title "$TITLE" --notes-file /tmp/notes.md
+          fi

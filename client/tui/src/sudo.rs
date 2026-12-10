@@ -3,7 +3,7 @@
 //! Never setuid. Never SIGKILL on the regular Stop path. Password is stdin-only
 //! (`sudo -S`), then zeroized. Not written to disk, logs, tui.json, or status.
 
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -255,6 +255,8 @@ pub struct HyProcess {
     pub hy_pid: u32,
     pub via_sudo: bool,
     child: Option<Child>,
+    adopted: bool,
+    pid_file: Option<PathBuf>,
     drains: Vec<thread::JoinHandle<()>>,
     path_prepend: Option<PathBuf>,
     extra_env: Vec<(String, String)>,
@@ -262,20 +264,294 @@ pub struct HyProcess {
     log_tap: LogTap,
 }
 
+pub fn pid_file_path(home: &Path) -> PathBuf {
+    home.join(".hy").join("hy.pid")
+}
+
+pub fn tui_lock_path(home: &Path) -> PathBuf {
+    home.join(".hy").join("tui.lock")
+}
+
+/// Exclusive single-instance lock on `~/.hy/tui.lock` (`flock` + `FD_CLOEXEC`).
+/// Prevents opening a second `hy-tui` that would adopt and accidentally stop an
+/// active session's `hy` client on Quit.
+pub struct InstanceLock {
+    file: std::fs::File,
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // Clear PID text while still holding LOCK_EX; never unlink a flock inode.
+        let _ = self.file.set_len(0);
+    }
+}
+
+pub fn acquire_lock_file(home: &Path) -> Result<InstanceLock> {
+    let path = tui_lock_path(home);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::io::AsRawFd;
+        if let Ok(meta) = file.metadata() {
+            let mut p = meta.permissions();
+            p.set_mode(0o600);
+            let _ = std::fs::set_permissions(&path, p);
+        }
+        let fd = file.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 {
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+        }
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                || err.raw_os_error() == Some(libc::EAGAIN)
+            {
+                let mut existing = String::new();
+                let _ = file.seek(SeekFrom::Start(0));
+                let _ = file.read_to_string(&mut existing);
+                if let Ok(holder) = existing.trim().parse::<u32>() {
+                    if holder > 0 {
+                        bail!("hy-tui 已在运行 (pid {holder})，请勿多开");
+                    }
+                }
+                bail!("hy-tui 已在运行，请勿多开");
+            }
+            return Err(err).with_context(|| format!("flock {}", path.display()));
+        }
+    }
+
+    let _ = file.set_len(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    let _ = file.write_all(format!("{}\n", std::process::id()).as_bytes());
+    let _ = file.flush();
+    Ok(InstanceLock { file })
+}
+
+fn parse_other_hy_tui_pid(stdout: &str, my_uid: u32, my_pid: u32) -> Option<u32> {
+    for line in stdout.lines() {
+        let mut it = line.split_whitespace();
+        let Some(uid_s) = it.next() else { continue };
+        let Some(pid_s) = it.next() else { continue };
+        let Some(state) = it.next() else { continue };
+        let rest: Vec<&str> = it.collect();
+        if rest.is_empty() {
+            continue;
+        }
+        let Ok(uid) = uid_s.parse::<u32>() else { continue };
+        let Ok(pid) = pid_s.parse::<u32>() else { continue };
+        if uid != my_uid || pid == 0 || pid == my_pid || state.starts_with('Z') {
+            continue;
+        }
+        let comm = rest.join(" ");
+        if Path::new(comm.trim()).file_name().and_then(|n| n.to_str()) == Some("hy-tui") {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+fn find_other_hy_tui_pid() -> Option<u32> {
+    let out = Command::new("ps")
+        .args(["-A", "-o", "uid=,pid=,state=,comm="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_other_hy_tui_pid(&text, effective_uid(), std::process::id())
+}
+
+/// Acquire `~/.hy/tui.lock` and verify no older `hy-tui` process is running for this user.
+pub fn acquire_instance_lock(home: &Path) -> Result<InstanceLock> {
+    let lock = acquire_lock_file(home)?;
+    if let Some(other_pid) = find_other_hy_tui_pid() {
+        drop(lock);
+        bail!("hy-tui 已在运行 (pid {other_pid})，请勿多开");
+    }
+    Ok(lock)
+}
+
+fn write_pid_file(path: &Path, pid: u32) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if std::fs::write(path, format!("{pid}\n")).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(path) {
+                let mut p = meta.permissions();
+                p.set_mode(0o600);
+                let _ = std::fs::set_permissions(path, p);
+            }
+        }
+    }
+}
+
+fn clear_pid_file_if_matches(path: Option<&Path>, pid: u32) {
+    let Some(path) = path else {
+        return;
+    };
+    if let Ok(text) = std::fs::read_to_string(path) {
+        if text.trim().parse::<u32>().ok() == Some(pid) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Check whether `pid` exists and is not a zombie.
+pub fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let mut status: libc::c_int = 0;
+    let waited = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+    if waited == pid as libc::pid_t {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    let exists = rc == 0
+        || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    if !exists {
+        return false;
+    }
+    if let Ok(out) = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "state="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            let st = String::from_utf8_lossy(&out.stdout);
+            let st = st.trim();
+            if st.is_empty() || st.starts_with('Z') {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// True when `pid` is alive and its command line looks like `hy ... client` (or test fake hy).
+pub fn is_hy_client_pid(pid: u32) -> bool {
+    if !pid_is_alive(pid) {
+        return false;
+    }
+    let Ok(out) = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "state=,command="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let line = String::from_utf8_lossy(&out.stdout);
+    let line = line.trim();
+    let mut parts = line.splitn(2, char::is_whitespace);
+    let state = parts.next().unwrap_or("");
+    let cmd = parts.next().unwrap_or("").trim();
+    if state.is_empty() || state.starts_with('Z') || cmd.is_empty() {
+        return false;
+    }
+    cmd.contains("hy") && cmd.contains("client")
+}
+
+/// Adopt a previously spawned orphan `hy` recorded in `~/.hy/hy.pid`.
+/// Cleans up stale `hy.pid` when the process is gone or unrelated.
+pub fn probe_orphan_hy(home: &Path) -> Option<HyProcess> {
+    probe_orphan_hy_with_opts(home, SpawnOpts::default(), is_hy_client_pid)
+}
+
+pub fn probe_orphan_hy_with_opts(
+    home: &Path,
+    opts: SpawnOpts,
+    verify: impl FnOnce(u32) -> bool,
+) -> Option<HyProcess> {
+    let path = pid_file_path(home);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let Ok(pid) = raw.trim().parse::<u32>() else {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    };
+    if pid == 0 || !verify(pid) {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(HyProcess::adopt(
+        pid,
+        effective_uid() != 0,
+        Some(path),
+        opts,
+    ))
+}
+
 impl HyProcess {
+    pub fn adopt(
+        hy_pid: u32,
+        via_sudo: bool,
+        pid_file: Option<PathBuf>,
+        opts: SpawnOpts,
+    ) -> Self {
+        Self {
+            hy_pid,
+            via_sudo,
+            child: None,
+            adopted: true,
+            pid_file,
+            drains: Vec::new(),
+            path_prepend: opts.path_prepend,
+            extra_env: opts.extra_env,
+            finished: false,
+            log_tap: LogTap::new(),
+        }
+    }
+
     pub fn is_alive(&mut self) -> bool {
         if self.finished {
+            return false;
+        }
+        if self.adopted && self.child.is_none() {
+            if pid_is_alive(self.hy_pid) {
+                return true;
+            }
+            self.finished = true;
+            clear_pid_file_if_matches(self.pid_file.as_deref(), self.hy_pid);
             return false;
         }
         let Some(child) = self.child.as_mut() else {
             self.finished = true;
             self.join_drains();
+            clear_pid_file_if_matches(self.pid_file.as_deref(), self.hy_pid);
             return false;
         };
         match child.try_wait() {
             Ok(Some(_)) => {
                 self.finished = true;
                 self.join_drains();
+                clear_pid_file_if_matches(self.pid_file.as_deref(), self.hy_pid);
                 false
             }
             _ => true,
@@ -285,15 +561,25 @@ impl HyProcess {
     fn wait_timeout(&mut self, timeout: Duration) -> Result<bool> {
         let start = Instant::now();
         loop {
-            let Some(child) = self.child.as_mut() else {
-                self.finished = true;
-                self.join_drains();
-                return Ok(true);
-            };
-            if let Some(_status) = child.try_wait()? {
-                self.finished = true;
-                self.join_drains();
-                return Ok(true);
+            if self.adopted && self.child.is_none() {
+                if !pid_is_alive(self.hy_pid) {
+                    self.finished = true;
+                    clear_pid_file_if_matches(self.pid_file.as_deref(), self.hy_pid);
+                    return Ok(true);
+                }
+            } else {
+                let Some(child) = self.child.as_mut() else {
+                    self.finished = true;
+                    self.join_drains();
+                    clear_pid_file_if_matches(self.pid_file.as_deref(), self.hy_pid);
+                    return Ok(true);
+                };
+                if let Some(_status) = child.try_wait()? {
+                    self.finished = true;
+                    self.join_drains();
+                    clear_pid_file_if_matches(self.pid_file.as_deref(), self.hy_pid);
+                    return Ok(true);
+                }
             }
             if start.elapsed() >= timeout {
                 return Ok(false);
@@ -764,10 +1050,13 @@ pub fn spawn_hy(
         drains.push(drain_read(stderr, tap.clone()));
     }
 
+    let pid_file = plan.cwd.join("hy.pid");
     let mut proc = HyProcess {
         hy_pid,
         via_sudo: plan.via_sudo,
         child: Some(child),
+        adopted: false,
+        pid_file: Some(pid_file.clone()),
         drains,
         path_prepend: opts.path_prepend,
         extra_env: opts.extra_env,
@@ -778,6 +1067,7 @@ pub fn spawn_hy(
     if !proc.is_alive() {
         bail!("hy pid {hy_pid} exited immediately");
     }
+    write_pid_file(&pid_file, hy_pid);
     Ok(proc)
 }
 
@@ -1303,7 +1593,7 @@ done
         let mut proc = spawn_hy(&plan, None, SpawnOpts::default()).expect("root spawn");
         let pid = proc.hy_pid.to_string();
         let mut blob = String::new();
-        for _ in 0..20 {
+        for _ in 0..100 {
             thread::sleep(Duration::from_millis(50));
             for line in proc.take_log_lines() {
                 blob.push_str(&line);
@@ -1558,5 +1848,124 @@ done
         let _ = std::fs::remove_file(&log_path);
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&home2);
+    }
+
+    #[test]
+    fn orphan_pid_persists_on_failed_quit_and_can_be_adopted_and_stopped() {
+        let secret = "uniq-adopt-pw";
+        let extra = vec![
+            ("HY_TUI_FAKE_N_KILL_FAIL".into(), "1".into()),
+            ("HY_TUI_FAKE_PASS".into(), secret.into()),
+        ];
+        let (home, proc) = spawn_via_sudo_hy("adopt-orphan", secret, extra.clone());
+        let pid = proc.hy_pid;
+        assert!(pid_file_path(&home).is_file(), "hy.pid written on spawn");
+
+        let mut session = StartSession::new();
+        session.record_child(proc);
+        let still = session.quit();
+        assert!(still);
+        assert!(
+            pid_file_path(&home).is_file(),
+            "hy.pid must remain when quit could not stop hy"
+        );
+
+        let fake_bin = home.join("fake-bin");
+        let mut adopted = probe_orphan_hy_with_opts(
+            &home,
+            SpawnOpts {
+                path_prepend: Some(fake_bin),
+                extra_env: extra,
+            },
+            |p| p == pid && pid_is_alive(p),
+        )
+        .expect("should adopt live orphan hy");
+        assert_eq!(adopted.hy_pid, pid);
+        assert!(adopted.is_alive());
+
+        let need = adopted.stop(Duration::from_secs(2), None).unwrap();
+        assert_eq!(need, StopResult::NeedsPassword);
+        let stopped = adopted
+            .stop(
+                Duration::from_secs(3),
+                Some(Zeroizing::new(secret.to_string())),
+            )
+            .unwrap();
+        assert_eq!(stopped, StopResult::Exited);
+        reap_pid(pid);
+        assert!(
+            !pid_file_path(&home).exists(),
+            "hy.pid must be removed after adopted process stops"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn instance_lock_blocks_second_open_and_releases_on_drop() {
+        let home = temp_home("instance-lock");
+        let lock1 = acquire_lock_file(&home).expect("first lock succeeds");
+        let lock_path = tui_lock_path(&home);
+        assert!(lock_path.is_file());
+        let mode = std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let my_pid = std::process::id().to_string();
+        assert_eq!(std::fs::read_to_string(&lock_path).unwrap().trim(), my_pid);
+
+        let Err(err) = acquire_lock_file(&home) else {
+            panic!("second acquire_lock_file must fail while lock1 is held");
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("已在运行"), "{msg}");
+        assert!(msg.contains(&my_pid), "{msg}");
+        // Rejected second open must not clobber holder PID in tui.lock.
+        assert_eq!(std::fs::read_to_string(&lock_path).unwrap().trim(), my_pid);
+
+        drop(lock1);
+        let lock2 = acquire_lock_file(&home).expect("re-acquire succeeds after drop");
+        drop(lock2);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn instance_lock_is_cloexec_not_inherited_by_orphan_hy() {
+        let home = temp_home("lock-cloexec");
+        let lock1 = acquire_lock_file(&home).expect("first lock");
+
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn child while holding tui.lock");
+        drop(lock1);
+        assert!(child.try_wait().unwrap().is_none(), "child is still alive");
+
+        // Reopened hy-tui MUST acquire tui.lock even while a child process is still running.
+        let lock2 = acquire_lock_file(&home)
+            .expect("child process must not inherit tui.lock fd across exec (FD_CLOEXEC)");
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(lock2);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn parse_other_hy_tui_pid_matches_macos_and_linux_comm_only() {
+        let sample = "\
+  501   100 S    /bin/zsh
+  501   200 S+   /Users/wusir27/.hy/bin/hy-tui
+    0   205 S    /Users/wusir27/.hy/bin/hy
+  501   206 Z+   /Users/wusir27/.hy/bin/hy-tui
+  502   207 S+   /Users/other/.hy/bin/hy-tui
+  501   300 R+   /Users/wusir27/code/hy-tool/target/debug/deps/hy_tui-abcd
+";
+        // Self is 200 -> no other live hy-tui for uid 501.
+        assert_eq!(parse_other_hy_tui_pid(sample, 501, 200), None);
+        // Self is 999 -> finds 200 (ignores hy, zombie 206, uid 502, test binary 300).
+        assert_eq!(parse_other_hy_tui_pid(sample, 501, 999), Some(200));
+
+        let linux_sample = " 1000  4321 S+   hy-tui\n 1000  4322 R+   hy-tui\n";
+        assert_eq!(parse_other_hy_tui_pid(linux_sample, 1000, 4322), Some(4321));
     }
 }

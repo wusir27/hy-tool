@@ -140,9 +140,11 @@ Run 顶栏：`status` / `server` / `tun` / `pid` / `uptime`。下面是 **TUN �
 
 ---
 
-## 8. Stop
+## 8. Stop 与防多开
 
 Run 底栏 **Stop** = 对 hy 的 pid 发 **SIGINT**（与 USAGE 的 Ctrl+C 相同），超时再 **SIGTERM**。常规路径不用 SIGKILL。需要提权结束 root 的 hy 时先 `sudo -n kill`；若 timestamp 已过，弹出和 Start 同一套密码框，再 `sudo -S kill`。仍不用 SIGKILL。
+
+按 `q` 或 `Ctrl+C` 退出时，只要 `hy` 还在跑，也会先停掉 `hy`（`sudo` 超时同样弹密码框；只有在密码框里再按一次 `Ctrl+C`，才会只关界面、留 `hy` 在后台，下次重开会自动接管）。同一用户只能开一个 `hy-tui`，多开会直接提示已在运行并退出，免得关第二个窗口时把 `hy` 误停。
 
 > Stop 之后 tun / utun 应消失（Linux：`ip link`；macOS：`ifconfig <name>`）。创建失败时 hy 会报错退出，不留半残网卡。ICMP / ping **不会**走隧道，不要用 ping 判断是否通。
 
@@ -158,6 +160,8 @@ Run 底栏 **Stop** = 对 hy 的 pid 发 **SIGINT**（与 USAGE 的 Ctrl+C 相�
   client.yaml     # TUI Save / Start 写出
   tui.json        # 0600；规则单选 off/local/url、URL、本地路径；不含 auth
   route.conf      # 可选；url 模式下载到这里
+  hy.pid          # 0600；当前 hy 的 PID，异常退出后重开靠它接管
+  tui.lock        # 0600；单实例文件锁
 ```
 
 `auth` 只进 `client.yaml`。TUI 不做单独密钥库。

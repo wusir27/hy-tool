@@ -1,6 +1,6 @@
 [package]
 name = "hy-tui"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.85"
 description = "Terminal UI to write hy client.yaml, Start hy via sudo, and show TUN rates + logs (U5)"
